@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# build outputs of xp_build_emu.py / w2k_build_emu.py (embedded in the patch scripts)
+*_emu_*.bin
