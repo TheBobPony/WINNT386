@@ -46,6 +46,11 @@ for name, k in K.items():
     subprocess.run(args, check=True)
     emu = open(out, 'rb').read()
     print(f"    '{name}': dict(")
-    print(f"        sha1='{hashlib.sha1(d).hexdigest()}', " + ', '.join(f'{x}={k[x]:#x}' for x in k) + ',')
+    secs = [struct.unpack_from('<IIII', d, opt + optsz + 40 * i + 8) for i in range(nsec)]
+    foff = lambda a: next(raw + a - base - va for vsz, va, rsz, raw in secs if va <= a - base < va + rsz)
+    sig = ', '.join(f"{a:#x}: '{d[foff(a):foff(a) + 16].hex()}'" for a in sorted({v for v in k.values() if v >= base}))
+    print(f"        origin={origin:#x},")
+    print(f"        sig={{{sig}}},")
+    print('        ' + ', '.join(f'{x}={k[x]:#x}' for x in k) + ',')
     print(f"        emu_sha1='{hashlib.sha1(emu).hexdigest()}', emu_b64='{base64.b64encode(emu).decode()}'),")
     print(f'# {name}: origin {origin:#x}, {len(emu)} bytes', file=sys.stderr)

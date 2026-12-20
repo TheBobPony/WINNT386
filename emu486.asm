@@ -92,6 +92,13 @@ emu486_trap06:
         sub     esp, LOC
         mov     ebp, esp
         cld
+%ifdef CRUMB                            ; debug: CMOS 40h #UD count, 42h last #UD eip
+        mov     cl, 0x40
+        call    crumb_inc
+        mov     edx, [ebp+F_EIP]
+        mov     cl, 0x42
+        call    crumb_w32
+%endif
         mov     edi, ebp                ; zero the locals
         xor     eax, eax
         mov     ecx, LOC/4
@@ -184,6 +191,17 @@ done:
         iretd
 
 chain:
+%ifdef CRUMB                            ; debug: CMOS 46h last chained eip, 4Ah count, 4Ch opcode
+        mov     edx, [ebp+F_EIP]
+        mov     cl, 0x46
+        call    crumb_w32
+        mov     cl, 0x4A
+        call    crumb_inc
+        mov     al, 0x4C
+        out     0x70, al
+        mov     al, [ebp+V_OP]
+        out     0x71, al
+%endif
         mov     esp, ebp
         add     esp, LOC
         pop     fs
@@ -896,6 +914,85 @@ callbios_orig:
 PTE_COW equ 0x200                       ; software CopyOnWrite bit in an x86 NT PTE
 
 mmaf_hook:
+%ifdef CRUMB                            ; debug: CMOS 50h call count, 52h last address,
+        pushfd                          ; 56h caller
+        cli
+        push    eax
+        push    ecx
+        push    edx
+        mov     cl, 0x50
+        call    crumb_inc
+        mov     cl, 0x52                ; same page as the last fault: 5Fh repeat count
+        call    crumb_r32
+        xor     edx, [esp+24]
+        and     edx, 0xFFFFF000
+        jnz     .newpg
+        mov     cl, 0x5F
+        call    crumb_inc
+.newpg: mov     edx, [esp+24]
+        mov     cl, 0x52
+        call    crumb_w32
+        mov     edx, [esp+16]
+        mov     cl, 0x56
+        call    crumb_w32
+        mov     al, 0x5A                ; 5Ah FaultStatus
+        out     0x70, al
+        mov     al, [esp+20]
+        out     0x71, al
+        pop     edx
+        pop     ecx
+        pop     eax
+        popfd
+        push    dword [esp+16]
+        push    dword [esp+16]
+        push    dword [esp+16]
+        push    dword [esp+16]
+        call    .real
+        pushfd                          ; 5Bh status of the last call
+        cli
+        push    eax
+        push    ecx
+        push    edx
+        mov     edx, eax
+        mov     cl, 0x5B
+        call    crumb_w32
+        mov     al, 0x61                ; 61h PreviousMode
+        out     0x70, al
+        mov     al, [esp+28]
+        out     0x71, al
+        mov     edx, [esp+24]           ; 62h PTE, 66h PDE of the address after the call
+        shr     edx, 22
+        mov     edx, [PDE_BASE+edx*4]
+        mov     cl, 0x66
+        call    crumb_w32
+        mov     edx, [esp+24]
+        shr     edx, 22
+        test    byte [PDE_BASE+edx*4], 1
+        jz      .nopte
+        mov     edx, [esp+24]
+        shr     edx, 12
+        mov     edx, [PTE_BASE+edx*4]
+        mov     cl, 0x62
+        call    crumb_w32
+.nopte: mov     edx, [esp+32]           ; trap frame: 6Ah error code, 6Bh eip
+        test    edx, edx
+        jz      .notf
+        cmp     edx, 0x80000000
+        jb      .notf
+        mov     al, 0x6A
+        out     0x70, al
+        mov     al, [edx+0x64]
+        out     0x71, al
+        mov     edx, [edx+0x68]
+        mov     cl, 0x6B
+        call    crumb_w32
+.notf:  pop     edx
+        pop     ecx
+        pop     eax
+        popfd
+        ret     16
+.real:
+%endif
         push    dword [esp+16]
         push    dword [esp+16]
         push    dword [esp+16]
@@ -904,7 +1001,11 @@ mmaf_hook:
         test    eax, eax
         js      .ret
         cmp     byte [esp+4], 0         ; already a write fault
+%ifdef MPDIRTY
+        jne     .dirty
+%else
         jne     .ret
+%endif
         mov     edx, [esp+8]
         cmp     edx, 0x7FFF0000         ; user addresses
         jb      .cow
@@ -938,6 +1039,30 @@ mmaf_hook:
         pop     eax                     ; report the original fault's status
 .ret:
         ret     16
+%ifdef MPDIRTY
+; Multiprocessor kernels keep a writable page's hardware R/W bit clear until its first
+; write (MM_PTE_WRITE_MASK is the software bit 800h); the write faults and MmAccessFault
+; sets R/W and Dirty (42h). A 386 ignores R/W in kernel mode, so a kernel write goes
+; through and the CPU sets Dirty alone. Build 5001's MmAccessFault then takes a user
+; write fault on that page for a spurious one (writable, already dirty) and returns
+; without setting R/W: the write faults forever. Finish its job: set R/W and Dirty and
+; flush the TLB (no INVLPG on a 386: reload CR3).
+.dirty:
+        mov     edx, [esp+8]
+        mov     ecx, edx
+        shr     ecx, 22
+        test    byte [PDE_BASE+ecx*4], 1
+        jz      .ret
+        shr     edx, 12
+        mov     ecx, [PTE_BASE+edx*4]
+        and     ecx, 0x803 | PTE_COW    ; valid, R/W, MP write bit, copy-on-write
+        cmp     ecx, 0x801              ; valid + software write, not R/W, not CoW
+        jne     .ret
+        lock or dword [PTE_BASE+edx*4], 0x42
+        mov     ecx, cr3
+        mov     cr3, ecx
+        ret     16
+%endif
 
 mmaf_orig:                              ; relocated MmAccessFault prologue (6 bytes)
 %ifdef XP
@@ -953,6 +1078,55 @@ mmaf_orig:                              ; relocated MmAccessFault prologue (6 by
 %endif
         sub     esp, MMAF_LOCALS
         jmp     MMACCESSFAULT+6
+
+%ifdef CRUMB
+crumb_inc:                              ; cl = CMOS index: 16-bit counter += 1 (eax, ecx)
+        mov     al, cl
+        out     0x70, al
+        in      al, 0x71
+        inc     al
+        mov     ah, al
+        mov     al, cl
+        out     0x70, al
+        mov     al, ah
+        out     0x71, al
+        test    ah, ah
+        jnz     .r
+        inc     cl
+        mov     al, cl
+        out     0x70, al
+        in      al, 0x71
+        inc     al
+        mov     ah, al
+        mov     al, cl
+        out     0x70, al
+        mov     al, ah
+        out     0x71, al
+.r:     ret
+crumb_r32:                              ; cl = first CMOS index -> edx (eax, ecx)
+        mov     ch, 4
+        add     cl, 3
+.l:     shl     edx, 8
+        mov     al, cl
+        out     0x70, al
+        in      al, 0x71
+        mov     dl, al
+        dec     cl
+        dec     ch
+        jnz     .l
+        ret
+crumb_w32:                              ; cl = first CMOS index, edx = value (eax, ecx, edx)
+        mov     ch, 4
+.l:     mov     al, cl
+        out     0x70, al
+        mov     al, dl
+        out     0x71, al
+        shr     edx, 8
+        inc     cl
+        dec     ch
+        jnz     .l
+        ret
+%endif
 
 %ifdef X87
 %include "x87glue.asm"
